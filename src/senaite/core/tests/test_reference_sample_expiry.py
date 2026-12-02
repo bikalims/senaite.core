@@ -128,6 +128,14 @@ class TestReferenceSampleExpiry(BaseTestCase):
         self.assertEqual(api.get_workflow_status_of(self.past), "current")
         self.assertFalse(self.request.get(EXPIRY_CHECKED))
 
+    def test_viewlet_skips_configuration_registry(self):
+        viewlet = ReferenceSampleExpiryViewlet(
+            self.portal.portal_registry, self.request, None)
+        viewlet.update()
+        self.assertEqual(viewlet.render(), "")
+        self.assertEqual(api.get_workflow_status_of(self.past), "current")
+        self.assertFalse(self.request.get(EXPIRY_CHECKED))
+
     def test_viewlets_check_expiration_once_per_request(self):
         viewlet = ReferenceSampleExpiryViewlet(
             self.portal, self.request, None)

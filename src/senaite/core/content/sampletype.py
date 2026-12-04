@@ -413,7 +413,7 @@ class SampleType(Container):
     def setAdmittedStickerTemplates(self, value):
         mutator = self.mutator("admitted_sticker_templates")
         # ensure list and filter out empty dictionaries
-        value = filter(None, api.to_list(value))
+        value = [row for row in api.to_list(value) if row]
         if not value:
             value = DEFAULT_ADMITTED_STICKER_TEMPLATES
         mutator(self, value)
@@ -422,13 +422,21 @@ class SampleType(Container):
     AdmittedStickerTemplates = property(getAdmittedStickerTemplates,
                                         setAdmittedStickerTemplates)
 
+    def _get_sticker_template_settings(self):
+        """Return the settings row, treating invalid stored values as unset."""
+        rows = self.getAdmittedStickerTemplates()
+        if isinstance(rows, (list, tuple)) and rows:
+            if isinstance(rows[0], dict):
+                return rows[0]
+        return {}
+
     def getAdmittedStickers(self):
         """
         Returns the admitted sticker IDs defined.
 
         :return: An array of sticker IDs
         """
-        admitted = self.getAdmittedStickerTemplates()[0].get("admitted")
+        admitted = self._get_sticker_template_settings().get("admitted")
         if admitted:
             return admitted
         return []
@@ -439,7 +447,7 @@ class SampleType(Container):
 
         :return: A string as an sticker ID
         """
-        return self.getAdmittedStickerTemplates()[0].get("small_default")
+        return self._get_sticker_template_settings().get("small_default")
 
     def getDefaultLargeSticker(self):
         """
@@ -447,4 +455,4 @@ class SampleType(Container):
 
         :return: A string as an sticker ID
         """
-        return self.getAdmittedStickerTemplates()[0].get("large_default")
+        return self._get_sticker_template_settings().get("large_default")

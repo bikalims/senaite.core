@@ -137,6 +137,22 @@ If an unknown size is requested, the view falls back to the default sticker:
 Sample type sticker setup
 .........................
 
+An empty stored sticker grid falls back to the setup defaults when printing
+received samples from a batch:
+
+    >>> sampletype.admitted_sticker_templates = ""
+    >>> batch = api.create(portal.batches, "Batch", title="Receive Stickers")
+    >>> request["items"] = api.get_uid(sample)
+    >>> batch_view = api.get_view("sticker", context=batch, request=request)
+    >>> for size, expected in (("", DEFAULT_STICKER),
+    ...                        ("small", SMALL_STICKER),
+    ...                        ("large", LARGE_STICKER)):
+    ...     request["size"] = size
+    ...     assert batch_view.get_selected_template() == expected
+    ...     assert expected in [
+    ...         template["id"] for template in batch_view.get_available_templates()]
+    >>> request["items"] = ""
+
 We can set admitted stickers in the sample type:
 
     >>> SAMPLE_TYPE_SMALL_STICKER = "Code_128_1x48mm.pt"

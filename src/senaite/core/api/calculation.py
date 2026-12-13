@@ -29,16 +29,28 @@ its text, so a value cannot add code to the formula (see `bind_values`).
 
 import ast
 import importlib
+import inspect
 import math
 import re
+from functools import partial
+from string import Formatter
 
+from Acquisition import aq_base
 from bika.lims import api
+from persistent import Persistent
+from plone.registry.interfaces import IRegistry
 from RestrictedPython import compile_restricted_eval
 from RestrictedPython.Eval import default_guarded_getitem
 from RestrictedPython.Eval import default_guarded_getiter
 from RestrictedPython.Guards import guarded_iter_unpack_sequence
 from RestrictedPython.Guards import guarded_unpack_sequence
 from RestrictedPython.transformer import INSPECT_ATTRIBUTES
+from senaite.core.config.registry import CALCULATION_IMPORT_MODULES
+from senaite.core.config.registry import FORBIDDEN_CALCULATION_IMPORT_MODULES
+from senaite.core.interfaces import ICalculationModule
+from senaite.core.registry.schema import ICalculationImportsRegistry
+from zope.component import getUtility
+from zope.component import queryUtility
 
 
 class UnsafeFormula(ValueError):
@@ -124,6 +136,13 @@ PRIVATE_PREFIX = "_"
 # Names starting with this are refused
 DUNDER_PREFIX = "__"
 
+# The registry record of the modules a calculation may import from
+IMPORT_MODULES_RECORD = "{}.calculation_import_modules".format(
+    ICalculationImportsRegistry.__identifier__)
+
+# Separates the parts of the dotted name of a module
+MODULE_SEPARATOR = "."
+
 # The variables a formula reads its values from: `formula_value0`, ...
 VALUE_PREFIX = "formula_value"
 
@@ -145,9 +164,36 @@ UNSAFE_ATTRIBUTES = INSPECT_ATTRIBUTES | frozenset([
     "mro",
 ])
 
-# Attributes of a text that may not be used: `format` reads attributes
+# The attribute of a text that formats it. A formula may use it, but its
+# fields must not read attributes or items, see `format_text`
+FORMAT_ATTRIBUTE = "format"
+
+# Attributes of a text that may not be used: `format_map` reads attributes
 # itself, without any check
-UNSAFE_TEXT_ATTRIBUTES = ("format", "format_map")
+UNSAFE_TEXT_ATTRIBUTES = ("format_map",)
+
+# Characters of a field of a format text that read an attribute or an item
+UNSAFE_FIELD_CHARACTERS = (".", "[")
+
+# Functions and attributes that read or write files or reach the memory,
+# e.g. of the arrays of `numpy`, which `scipy` returns too. Refused as
+# imports and as attributes
+FILE_ATTRIBUTES = frozenset([
+    "DataSource",
+    "ctypes",
+    "dump",
+    "fromfile",
+    "fromregex",
+    "genfromtxt",
+    "load",
+    "loadtxt",
+    "memmap",
+    "save",
+    "savetxt",
+    "savez",
+    "savez_compressed",
+    "tofile",
+])
 
 # The values of a dependency a formula may refer to by a suffix
 DEPENDENCY_SUFFIXES = (
@@ -216,18 +262,176 @@ def get_module_member(dotted_name, member):
     return getattr(module, member, None)
 
 
+def get_allowed_modules():
+    """The modules the Python imports of a calculation may name
+
+    :returns: the dotted names the site allows, or the default ones when
+        the site has no record for them yet
+    """
+    registry = queryUtility(IRegistry)
+    modules = registry.get(IMPORT_MODULES_RECORD) if registry else None
+    if modules is None:
+        modules = CALCULATION_IMPORT_MODULES
+    return [module.strip() for module in modules if module.strip()]
+
+
+def allow_module(module):
+    """Allow the Python imports of a calculation to name the module
+
+    An add-on allows the module it provides for calculations with this, e.g.
+    in an upgrade step, also when the upgrade step of SENAITE that adds the
+    record has not run yet.
+
+    :param module: the dotted name of a module, e.g. `senaite.patient.calc`
+    :raises ValueError: when calculations must never import from the module
+    """
+    module = str(module).strip()
+    if is_forbidden_module(module):
+        raise ValueError(
+            "Calculations must not import from {}".format(module))
+    registry = getUtility(IRegistry)
+    if registry.get(IMPORT_MODULES_RECORD) is None:
+        registry.registerInterface(ICalculationImportsRegistry)
+    modules = registry[IMPORT_MODULES_RECORD] or []
+    if module not in modules:
+        registry[IMPORT_MODULES_RECORD] = sorted(set(modules) | {module})
+
+
+def is_registered_module(module):
+    """Whether an add-on provides the module for calculations
+
+    :param module: the dotted name of a module, e.g. `senaite.patient.calc`
+    :returns: True when the module is registered as `ICalculationModule`
+    """
+    return queryUtility(ICalculationModule, name=module) is not None
+
+
+def is_forbidden_module(module):
+    """Whether a calculation may never import from the module
+
+    :param module: the dotted name of a module, e.g. `os.path`
+    :returns: True for a forbidden module or a submodule of one, unless an
+        add-on provides the module for calculations
+    """
+    if is_registered_module(module):
+        return False
+    for forbidden in FORBIDDEN_CALCULATION_IMPORT_MODULES:
+        if module == forbidden or module.startswith(
+                forbidden + MODULE_SEPARATOR):
+            return True
+    return False
+
+
+def is_allowed_module(module):
+    """Whether the Python imports of a calculation may name the module
+
+    :param module: the dotted name of a module, e.g. `math`
+    :returns: True when the site allows the module and it is not forbidden
+    """
+    if is_forbidden_module(module):
+        return False
+    return module in get_allowed_modules()
+
+
+def check_import(record):
+    """Refuse an import a calculation must not use
+
+    Checked before anything is imported: importing a module runs its code.
+
+    :param record: an import of a calculation, `{"module", "function"}`
+    :raises UnsafeFormula: when the module is not allowed or the member is
+        private
+    """
+    module, member = record["module"], record["function"]
+    if not is_allowed_module(module):
+        raise UnsafeFormula(
+            "A calculation must not import from {}".format(module))
+    if is_unsafe_attribute(member):
+        raise UnsafeFormula(
+            "A calculation must not import {}".format(member))
+
+
+def is_submodule(name, module):
+    """Whether the module name is a submodule of the module
+
+    :param name: the dotted name of a module, e.g. `senaite.patient.calc.age`
+    :param module: the dotted name of a module, e.g. `senaite.patient.calc`
+    """
+    return name.startswith(module + MODULE_SEPARATOR)
+
+
+def get_exported_names(module):
+    """The names the module lists in its `__all__`
+
+    :param module: the dotted name of a module
+    :returns: tuple of names, empty when the module has no `__all__`
+    """
+    try:
+        found = importlib.import_module(module)
+    except ImportError:
+        return ()
+    return tuple(getattr(found, "__all__", None) or ())
+
+
+def is_own_function(module, member, name=None):
+    """Whether the member is a function the module defines itself
+
+    A function the module imports from one of its submodules counts as its
+    own when the module lists it in its `__all__`, e.g. a package that
+    exports the functions of its submodules.
+
+    :param module: the dotted name of a module
+    :param member: the member of the module
+    :param name: the name the member is imported with
+    """
+    if not inspect.isfunction(member):
+        return False
+    if member.__module__ == module:
+        return True
+    if not is_submodule(member.__module__, module):
+        return False
+    return name in get_exported_names(module)
+
+
+def check_member(module, member, name=None):
+    """Refuse a member of a module a calculation must not use
+
+    Checked after the import: a member that is a module leads to any other
+    module, e.g. to the forbidden ones. Of a module an add-on provides, only
+    the functions it defines itself may be used, not what it imports, except
+    the functions of its submodules it lists in its `__all__`.
+
+    :param module: the dotted name of the module
+    :param member: the member of the module
+    :param name: the name the member is imported with
+    :raises UnsafeFormula: when the member is a module, or not a function of
+        a module an add-on provides
+    """
+    if inspect.ismodule(member):
+        raise UnsafeFormula("A calculation must not import the module {}"
+                            .format(member.__name__))
+    if is_registered_module(module) and not is_own_function(
+            module, member, name):
+        raise UnsafeFormula(
+            "A calculation may import only the functions of {}".format(
+                module))
+
+
 def get_import(record):
     """The member of a module a calculation imports
 
     :param record: an import of a calculation, `{"module", "function"}`
     :returns: the member
+    :raises UnsafeFormula: when the import is not allowed
     :raises ImportError: when the module or member is missing
     """
+    check_import(record)
     module, member = record["module"], record["function"]
     found = get_module_member(module, member)
     if found is None:
         raise ImportError("Could not find member {} of module {}".format(
             member, module))
+    check_member(module, found, member)
     return found
 
 
@@ -250,7 +454,9 @@ def is_unsafe_attribute(name):
 
     :param name: the name of an attribute
     """
-    return name.startswith(PRIVATE_PREFIX) or name in UNSAFE_ATTRIBUTES
+    if name.startswith(PRIVATE_PREFIX):
+        return True
+    return name in UNSAFE_ATTRIBUTES or name in FILE_ATTRIBUTES
 
 
 def is_text(obj):
@@ -261,6 +467,51 @@ def is_text(obj):
     if isinstance(obj, type):
         return issubclass(obj, basestring)
     return isinstance(obj, basestring)
+
+
+def get_unsafe_field(text):
+    """The field of a format text that reads an attribute or an item, or None
+
+    :param text: the text to format, e.g. `"{:.0f} / {:.0f}"`
+    :returns: the field, e.g. `0.__class__` or `0[0]`, or None when the text
+        is fine or no valid format text
+    """
+    try:
+        parsed = list(Formatter().parse(text))
+    except ValueError:
+        # an invalid format text fails when the formula is evaluated
+        return None
+    for literal, field, spec, conversion in parsed:
+        if field and any(char in field for char in UNSAFE_FIELD_CHARACTERS):
+            return field
+        # the format spec may hold fields itself, e.g. `"{:{}}"`
+        unsafe = spec and get_unsafe_field(spec)
+        if unsafe:
+            return unsafe
+    return None
+
+
+def check_format_text(text):
+    """Refuse a format text whose fields read attributes or items
+
+    :param text: the text to format, e.g. `"{:.0f} / {:.0f}"`
+    :raises UnsafeFormula: when a field reads an attribute or an item, e.g.
+        `"{0.__class__}"` or `"{0[0]}"`
+    """
+    field = get_unsafe_field(text)
+    if field:
+        raise UnsafeFormula(
+            "A formula must not use the field {}".format(field))
+
+
+def format_text(text, *args, **kwargs):
+    """Format a text like its `format` method, as a formula may
+
+    :param text: the text to format
+    :raises UnsafeFormula: when a field reads an attribute or an item
+    """
+    check_format_text(text)
+    return text.format(*args, **kwargs)
 
 
 def get_formula_attribute(obj, name, *default):
@@ -277,7 +528,22 @@ def get_formula_attribute(obj, name, *default):
         raise UnsafeFormula("A formula must not use {}".format(name))
     if name in UNSAFE_TEXT_ATTRIBUTES and is_text(obj):
         raise UnsafeFormula("A formula must not use {}".format(name))
-    return getattr(obj, name, *default)
+    if name == FORMAT_ATTRIBUTE and is_text(obj):
+        # the text type takes the text as its first argument
+        if isinstance(obj, type):
+            return format_text
+        return partial(format_text, obj)
+    # a content object leads to the whole site, without permission checks
+    if isinstance(aq_base(obj), Persistent):
+        raise UnsafeFormula(
+            "A formula must not use the attribute {} of an object"
+            .format(name))
+    value = getattr(obj, name, *default)
+    # a module leads to any other module, e.g. to the forbidden ones
+    if inspect.ismodule(value):
+        raise UnsafeFormula(
+            "A formula must not use the module {}".format(name))
+    return value
 
 
 def apply_function(function, *args, **kwargs):
@@ -312,14 +578,35 @@ def get_unsafe_name(node):
     return None
 
 
+def get_format_text(node):
+    """The literal text a node of a formula formats, or None
+
+    :param node: a node of the syntax tree of a formula
+    :returns: the text of `"...".format(...)` or `str.format("...", ...)`
+    """
+    if not isinstance(node, ast.Call):
+        return None
+    function = node.func
+    if not isinstance(function, ast.Attribute):
+        return None
+    if function.attr != FORMAT_ATTRIBUTE:
+        return None
+    if isinstance(function.value, ast.Str):
+        return function.value.s
+    # the text type takes the text as its first argument
+    if node.args and isinstance(node.args[0], ast.Str):
+        return node.args[0].s
+    return None
+
+
 def check_expression(expression):
     """Refuse an expression that reaches the internals of Python objects
 
     :param expression: a Python expression, e.g. a formula with its values
         bound to variables (see `bind_values`)
     :raises SyntaxError: when the expression is not valid Python
-    :raises UnsafeFormula: when the expression uses a private attribute or
-        a dunder name
+    :raises UnsafeFormula: when the expression uses a private attribute, a
+        dunder name or a field of a format text that reads an attribute
     """
     tree = ast.parse(expression, mode="eval")
     for node in ast.walk(tree):
@@ -327,6 +614,9 @@ def check_expression(expression):
         if name:
             raise UnsafeFormula(
                 "A formula must not use {}".format(name))
+        text = get_format_text(node)
+        if text is not None:
+            check_format_text(text)
 
 
 def check_formula(formula):

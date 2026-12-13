@@ -3,6 +3,68 @@
     xmlns:genericsetup="http://namespaces.zope.org/genericsetup">
 
   <genericsetup:upgradeStep
+      title="SENAITE.CORE 2.7.0: Remove unused worksheet template columns"
+      description="Drop the getWorksheetTemplateUID and getWorksheetTemplateURL
+                   metadata columns from the worksheet catalog, that are not
+                   used anymore"
+      source="2771"
+      destination="2772"
+      handler=".v02_07_000.remove_worksheet_template_columns"
+      profile="senaite.core:default"/>
+
+  <genericsetup:upgradeStep
+      title="SENAITE.CORE 2.7.0: Move the layout of the Sample Add form"
+      description="The Sample Add form reads the order and the visibility of
+                   its fields from the senaite setup, but they stayed in
+                   bika_setup. Move them, unless the senaite setup has a
+                   layout already."
+      source="2770"
+      destination="2771"
+      handler=".v02_07_000.move_sample_add_form_layout"
+      profile="senaite.core:default"/>
+
+  <genericsetup:upgradeStep
+      title="SENAITE.CORE 2.7.0: Restore the uid_catalog records of moved objects"
+      description="Moving a Dexterity object removed its record from the
+                   uid_catalog, so that it was no longer found by its UID.
+                   Catalog the objects whose UID is missing there."
+      source="2769"
+      destination="2770"
+      handler=".v02_07_000.restore_missing_uid_catalog_records"
+      profile="senaite.core:default"/>
+
+  <genericsetup:upgradeStep
+      title="SENAITE.CORE 2.7.0: Migrate SupplierContact to Dexterity"
+      description="Convert the Archetypes SupplierContact content type to
+                   Dexterity. The contacts stay inside their Supplier, that is
+                   Dexterity already, so nothing is moved."
+      source="2768"
+      destination="2769"
+      handler=".v02_07_000.migrate_suppliercontacts_to_dx"
+      profile="senaite.core:default"/>
+
+  <genericsetup:upgradeStep
+      title="SENAITE.CORE 2.7.0: Allow the modules calculations import from"
+      description="Calculations may import only from the modules the site
+                   allows. Allow the mathematical ones and the ones the
+                   calculations of the site already use, except modules that
+                   reach the system, the interpreter or the database."
+      source="2767"
+      destination="2768"
+      handler=".v02_07_000.allow_calculation_imports"
+      profile="senaite.core:default"/>
+
+  <genericsetup:upgradeStep
+      title="SENAITE.CORE 2.7.0: Refresh the analyses keywords of samples"
+      description="Sites upgraded past 2749 kept samples without the
+                   getAnalysesKeywords metadata, because the step returned
+                   early when the column existed already."
+      source="2766"
+      destination="2767"
+      handler=".v02_07_000.add_sample_analyses_keywords_metadata"
+      profile="senaite.core:default"/>
+
+  <genericsetup:upgradeStep
       title="SENAITE.CORE 2.7.0: Index the existing content in new indexes"
       description="The upgrade added indexes to the sample and analysis
                    catalogs without the existing content, so filters and
@@ -10,6 +72,18 @@
       source="2765"
       destination="2766"
       handler=".v02_07_000.reindex_new_core_indexes"
+      profile="senaite.core:default"/>
+
+  <genericsetup:upgradeStep
+      title="SENAITE.CORE 2.7.0: Rename the attachments catalog"
+      description="Rename `senaite_attachments_catalog` to
+                   `senaite_catalog_attachments`, so it follows the naming
+                   of every other SENAITE catalog. The old name also made
+                   the client-tree reindex skip the catalog, because the
+                   list of catalogs to visit spelled it the regular way."
+      source="2764"
+      destination="2765"
+      handler=".v02_07_000.rename_attachments_catalog"
       profile="senaite.core:default"/>
 
   <genericsetup:upgradeStep
@@ -676,18 +750,6 @@
       source="2659"
       destination="2700"
       handler=".v02_07_000.upgrade"
-      profile="senaite.core:default"/>
-
-  <genericsetup:upgradeStep
-      title="SENAITE.CORE 2.7.0: Rename the attachments catalog"
-      description="Rename `senaite_attachments_catalog` to
-                   `senaite_catalog_attachments`, so it follows the naming
-                   of every other SENAITE catalog. The old name also made
-                   the client-tree reindex skip the catalog, because the
-                   list of catalogs to visit spelled it the regular way."
-      source="2764"
-      destination="2765"
-      handler=".v02_07_000.rename_attachments_catalog"
       profile="senaite.core:default"/>
 
 </configure>

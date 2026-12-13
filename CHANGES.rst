@@ -6,6 +6,44 @@ Changelog
 
 - Expire overdue reference samples from a viewlet and show a red expiry icon
 - #3027 Fix Sample Points sorting and filtering by Sample Types
+- #3107 Fix ASTM results attributed to a retired instrument registration
+- #3101 Fix the reindex of client-tree content rereading the catalog metadata
+- #3100 Fix moving the contents of objects migrated to Dexterity
+- #3099 Fix the label catalog keeps objects whose last label was removed
+- #3088 Fix linking a user overwrites the e-mail address of the contact
+- #3005 Remove unused getWorksheetTemplateUID/URL worksheet catalog columns
+- #3054 Fix Date Sampled requirement with sampling workflow
+- #2931 Fix address widget labels for countries with mixed subdivision types
+- #2789 Show number of samples in Batch listings
+- #3098 Fix the layout of the Sample Add form lost on upgrade
+- #3004 Speed up the creation of worksheets with a worksheet template
+- #3097 Fix duplicate categories in the analysis specification listing
+- #3096 Fix moved Dexterity objects are no longer found by UID
+- #3095 Fix the upgrade from 2.5 failing with an undefined add_permission property
+- #3032 Publish the samples when the results report is stored
+- #3093 Let the browser cache the site logo
+- #3094 Restrict the temporary context to the search of the reference widgets
+- #3092 Allow calculations to import the functions a module exports from its submodules
+- #3091 Let the browser cache theme icons and use the default icon
+- #3090 Escape the values of rendered HTML attributes
+- #3089 Restrict the theme view to its icon functions
+- #3086 Limit the lines of the paste dialog to the number of samples
+- #3031 Migrate SupplierContact to Dexterity
+- #3085 Allow to remove all analyses from "Manage analyses"
+- #3079 Skip the objects whose state cannot be loaded in the client token reindex
+- #3040 Send a SENAITE test e-mail from the mail settings
+- #3067 Allow calculations to import only from the modules the site allows
+- #3084 Fix the line numbers of the paste dialog do not scroll with the values
+- #3083 Log a transition that is not allowed once, as a warning
+- #3082 Fix the analysis columns order is not migrated to the setup
+- #3081 Fix the partitions of a sample are not listed in order
+- #3078 Skip the members loop of the local roles when no dynamic roles apply
+- #3076 Let a formula format a text, without fields that read attributes
+- #3075 Move the attachments catalog upgrade step to the top
+- #3071 Fix the analyses keywords of existing samples stay empty after the upgrade
+- #3070 Fix the setup fields migration overwrites settings with outdated values
+- #3069 Fix the worksheet migration refuses to rename the worksheets folder
+- #3080 Honour min/max operators in Dynamic Analysis Specifications
 - #3051 Draw section headings inside a fieldset
 - #3073 Fix the upgrade step events fire for every migrated multifile
 - #3072 Reindex the client tree only once in the 2.7.0 upgrade

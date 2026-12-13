@@ -19,7 +19,9 @@
 # Some rights reserved, see README and LICENSE.
 
 
+import copy
 import json
+from collections import Counter
 from datetime import timedelta
 
 import six
@@ -27,6 +29,8 @@ import transaction
 from bika.lims import api
 from bika.lims.api import safe_unicode as u
 from bika.lims.api import snapshot as snap_api
+from bika.lims.browser.analysisrequest.add2 import \
+    AR_CONFIGURATION_STORAGE
 from bika.lims.browser.fields.uidreferencefield import get_backreferences
 from bika.lims.browser.fields.uidreferencefield import \
     get_storage as get_at_backref_storage
@@ -34,6 +38,7 @@ from bika.lims.interfaces import IAuditable
 from bika.lims.interfaces import IDetachedPartition
 from bika.lims.interfaces import IInvalidated
 from bika.lims.workflow.analysisrequest import do_action_to_analyses
+from BTrees.OOBTree import OOBTree
 from senaite.core.interfaces import IDispatched
 from bika.lims.utils import tmpID
 from persistent.list import PersistentList
@@ -41,12 +46,18 @@ from plone.app.blob.field import BlobWrapper
 from plone.dexterity.utils import createContent
 from plone.namedfile.file import NamedBlobFile
 from plone.namedfile.interfaces import INamed
+from plone.registry.interfaces import IRegistry
 from Products.CMFEditions.interfaces import IVersioned
 from senaite.core import logger
 from senaite.core.api import dtime
+from senaite.core.api.calculation import allow_module
+from senaite.core.api.calculation import get_allowed_modules
+from senaite.core.api.calculation import is_forbidden_module
 from senaite.core.api.catalog import add_column
 from senaite.core.api.catalog import del_column
 from senaite.core.api.catalog import del_index
+from senaite.core.api.catalog import get_loaded_object
+from senaite.core.api.catalog import get_loaded_object_by_path
 from senaite.core.api.catalog import reindex_index
 from senaite.core.catalog import ANALYSIS_CATALOG
 from senaite.core.catalog import ATTACHMENTS_CATALOG
@@ -61,6 +72,7 @@ from senaite.core.catalog.attachments_catalog import TYPES as ATTACHMENTS_TYPES
 from senaite.core.catalog.client_catalog import CATALOG_ID as CLIENT_CATALOG
 from senaite.core.config import PROJECTNAME as product
 from senaite.core.interfaces import IContentMigrator
+from senaite.core.registry.schema import ICalculationImportsRegistry
 from senaite.core.interfaces.catalog import ISenaiteCatalogObject
 from senaite.core.schema.addressfield import BILLING_ADDRESS
 from senaite.core.schema.addressfield import NAIVE_ADDRESS
@@ -77,6 +89,7 @@ from senaite.core.upgrade.utils import UpgradeUtils
 from senaite.core.upgrade.utils import blob_to_named_file
 from senaite.core.upgrade.utils import copy_snapshots
 from senaite.core.upgrade.utils import delete_object
+from senaite.core.upgrade.utils import get_catalog_uids
 from senaite.core.upgrade.utils import import_typeinfo
 from senaite.core.upgrade.utils import is_stale_uid_catalog_path
 from senaite.core.upgrade.utils import iter_senaite_catalogs
@@ -84,11 +97,14 @@ from senaite.core.upgrade.utils import permanently_allow_type_for
 from senaite.core.upgrade.utils import rebuild_index
 from senaite.core.upgrade.utils import remove_at_portal_types
 from senaite.core.upgrade.utils import repair_uid_catalog_path
+from senaite.core.upgrade.utils import restore_uid_catalog_record
 from senaite.core.upgrade.utils import temporary_allow_type
+from senaite.core.upgrade.utils import temporary_type_info
 from senaite.core.upgrade.utils import uncatalog_object
 from senaite.core.upgrade.v02_06_000 import get_setup_folder
 from zope.annotation.interfaces import IAnnotations
 from zope.component import getMultiAdapter
+from zope.component import getUtility
 from zope.interface import alsoProvides
 from zope.interface import noLongerProvides
 
@@ -109,6 +125,7 @@ REMOVE_AT_TYPES = [
     "Method",
     "Methods",
     "Multifile",
+    "SupplierContact",
     "Worksheet",
     "WorksheetFolder",
     "AuditLog",
@@ -122,6 +139,23 @@ PORTAL_FOLDER_ITEMS = {
 
 EXCLUDE_FROM_NAV_BEHAVIOR = (
     "plone.app.dexterity.behaviors.exclfromnav.IExcludeFromNavigationDefault"
+)
+
+# Setup fields that 2.6.0 already stored in the senaite setup: their AT
+# accessors forward to it, and the AT storage only holds the values from
+# before. Migrating them would overwrite the current settings with these
+SETUP_FIELDS_IN_DX = (
+    "AllowManualResultCaptureDate",
+    "AlwaysCCResponsiblesInReportEmail",
+    "CategorizeSampleAnalyses",
+    "DateSampledRequired",
+    "EmailBodySamplePublication",
+    "EmailFromSamplePublication",
+    "EnableGlobalAuditlog",
+    "ImmediateResultsEntry",
+    "MaxNumberOfSamplesAdd",
+    "SampleAnalysesRequired",
+    "ShowLabNameInLogin",
 )
 
 # Indexes the 2.7.0 upgrade adds to existing core catalogs. Before #3068 the
@@ -167,6 +201,56 @@ def reindex_empty_index(catalog_id, index):
                 % (index, catalog_id, len(catalog)))
     reindex_index(catalog, index)
     logger.info("Reindexing '%s' in '%s' [DONE]" % (index, catalog_id))
+
+
+def get_calculation_import_modules(calculation):
+    """The modules the Python imports of a calculation name
+
+    The registry record holds ASCII text, while the records of an import
+    hold unicode, so the names are converted. A name that is no ASCII text
+    cannot be the name of a module and is left out.
+    """
+    modules = []
+    for record in calculation.getPythonImports() or []:
+        module = (record.get("module") or "").strip()
+        if not module:
+            continue
+        try:
+            modules.append(str(module))
+        except UnicodeEncodeError:
+            logger.warn("Calculation {} imports from {!r}, which is no "
+                        "module".format(api.get_path(calculation), module))
+    return modules
+
+
+@upgradestep(product, version)
+def allow_calculation_imports(tool):
+    """Allow the modules calculations import from, and no more.
+
+    The Python imports of a calculation may name only the modules the site
+    allows. The record starts with the mathematical modules and the ones
+    the calculations of the site already use, so that their formulas keep
+    working. A module that reaches the system, the interpreter or the
+    database is left out even when a calculation uses it; that calculation
+    gives no result until its import is changed.
+    """
+    registry = getUtility(IRegistry)
+    registry.registerInterface(ICalculationImportsRegistry)
+    catalog = api.get_tool(SETUP_CATALOG)
+    # whoever runs the upgrade, every calculation counts
+    query = {"portal_type": "Calculation"}
+    for brain in catalog.unrestrictedSearchResults(query):
+        calculation = brain._unrestrictedGetObject()
+        for module in get_calculation_import_modules(calculation):
+            if is_forbidden_module(module):
+                logger.warn(
+                    "Calculation {} imports from {}, which calculations "
+                    "must not use any more".format(
+                        api.get_path(calculation), module))
+                continue
+            allow_module(module)
+    logger.info("Calculations may import from: {}".format(
+        ", ".join(sorted(get_allowed_modules()))))
 
 
 @upgradestep(product, version)
@@ -298,6 +382,90 @@ def remove_stale_uid_catalog_records(tool):
         repair_uid_catalog_path(portal, catalog, path)
 
     logger.info("Removing stale uid_catalog records [DONE]")
+
+
+@upgradestep(product, version)
+def move_sample_add_form_layout(tool):
+    """Move the layout of the Sample Add form to the senaite setup
+
+    The order and the visibility of the fields of the Sample Add form are
+    stored in an annotation. The form reads it from the senaite setup since
+    the settings were moved there (#2821), but the annotation stayed in
+    `bika_setup`, so the form fell back to the default layout.
+
+    The layout is moved when the senaite setup has none, or an empty one,
+    as the form creates an empty layout when it reads none. A layout saved
+    in the senaite setup since is kept, as it is the one in use.
+    """
+    logger.info("Moving the layout of the Sample Add form ...")
+    old_annotations = IAnnotations(api.get_bika_setup())
+    new_annotations = IAnnotations(api.get_senaite_setup())
+
+    layout = old_annotations.get(AR_CONFIGURATION_STORAGE)
+    if not layout:
+        logger.info("No layout in bika_setup [SKIP]")
+    elif new_annotations.get(AR_CONFIGURATION_STORAGE):
+        logger.warn("Layout in the senaite setup already, the one of "
+                    "bika_setup is not used [SKIP]")
+    else:
+        items = copy.deepcopy(dict(layout))
+        new_annotations[AR_CONFIGURATION_STORAGE] = OOBTree(items)
+        del old_annotations[AR_CONFIGURATION_STORAGE]
+
+    logger.info("Moving the layout of the Sample Add form [DONE]")
+
+
+@upgradestep(product, version)
+def restore_missing_uid_catalog_records(tool):
+    """Catalog the objects that are missing in the uid_catalog
+
+    `api.move_object` removed the uid_catalog record of a moved Dexterity
+    object without adding a new one. Such an object is no longer found by
+    its UID, and every reference to it looks broken.
+
+    The UIDs of the other catalogs are compared with the ones of the
+    uid_catalog, so only the objects behind a missing UID are woken up.
+    Objects that do not belong into the uid_catalog and records of objects
+    that no longer exist are left alone.
+    """
+    logger.info("Restoring missing uid_catalog records ...")
+
+    portal = tool.aq_inner.aq_parent
+    uid_catalog = api.get_tool("uid_catalog", context=portal)
+    known = get_catalog_uids(uid_catalog)
+    catalogs = list(iter_senaite_catalogs())
+    catalogs.append(api.get_tool("portal_catalog", context=portal))
+    restored = Counter()
+
+    for catalog in catalogs:
+        missing = get_catalog_uids(catalog) - known
+        for uid in missing:
+            obj = restore_uid_catalog_record(portal, uid_catalog, catalog, uid)
+            if obj is not None:
+                restored[api.get_portal_type(obj)] += 1
+        known.update(missing)
+
+    logger.info("Restored %s uid_catalog records: %s" % (
+        sum(restored.values()), dict(restored)))
+    logger.info("Restoring missing uid_catalog records [DONE]")
+
+@upgradestep(product, version)
+def remove_worksheet_template_columns(tool):
+    """Drop the `getWorksheetTemplateUID` and `getWorksheetTemplateURL`
+    metadata columns from `senaite_catalog_worksheet`
+
+    None of them is used anymore: the worksheets listing displayed the title of
+    the template with a link to it, resolved from the URL column, but the title
+    is displayed as plain text now, same as the samples listing does with the
+    title of the sample template.
+    """
+    catalog = api.get_tool(WORKSHEET_CATALOG, default=None)
+    if catalog is None:
+        return
+    for column in ["getWorksheetTemplateUID", "getWorksheetTemplateURL"]:
+        if del_column(catalog, column):
+            logger.info("Dropped '%s' column from %s"
+                        % (column, WORKSHEET_CATALOG))
 
 
 @upgradestep(product, version)
@@ -594,7 +762,9 @@ def seed_detached_partition_backrefs(tool):
 
     seeded = 0
     for num, brain in enumerate(brains, start=1):
-        sample = api.get_object(brain)
+        sample = get_loaded_object(brain)
+        if sample is None:
+            continue
         field = sample.getField("DetachedFrom")
         if field is None:
             continue
@@ -705,7 +875,9 @@ def setup_dispatch_workflow(tool):
         if num and num % 100 == 0:
             logger.info("Processing dispatched samples {}/{}"
                         .format(num, total))
-        sample = api.get_object(brain)
+        sample = get_loaded_object(brain)
+        if sample is None:
+            continue
         # Mark the sample first so the analysis lock guard allows the lock
         if not IDispatched.providedBy(sample):
             alsoProvides(sample, IDispatched)
@@ -790,6 +962,7 @@ def import_registry(tool):
     setup.runImportStepFromProfile(profile, "plone.app.registry")
 
 
+@upgradestep(product, version)
 def mark_invalidated_samples(tool):
     """Mark invalidated samples with IInvalidated interface
     """
@@ -802,8 +975,8 @@ def mark_invalidated_samples(tool):
             logger.info("Flagging invalidated samples {0}/{1}"
                         .format(num, total))
 
-        sample = api.get_object(brain)
-        if IInvalidated.providedBy(sample):
+        sample = get_loaded_object(brain)
+        if sample is None or IInvalidated.providedBy(sample):
             continue
 
         alsoProvides(sample, IInvalidated)
@@ -1175,6 +1348,19 @@ def get_destination_folder(folder_id):
     return folder
 
 
+def move_children(src, target):
+    """Move the contents of the source object into the target object
+
+    Cut and paste checks the permission to delete objects in the source,
+    which the workflows of some containers grant to nobody (e.g. the client
+    contacts acquire it from the clients folder). A migration has to move
+    the contents whatever the permissions, as the worksheets and methods
+    migrations do.
+    """
+    for child in src.objectValues():
+        api.move_object(child, target, check_constraints=False)
+
+
 @upgradestep(product, version)
 def migrate_contacts_to_dx(tool):
     """Migrate Contact objects from Archetypes to Dexterity
@@ -1214,6 +1400,44 @@ def migrate_contacts_to_dx(tool):
     logger.info("Migrating Contacts to Dexterity [DONE]")
 
 
+def migrate_person_fields(src, target):
+    """Copy the fields every Person-based type has from AT to DX
+
+    Shared by the migrators of the types that derive from `Person`, so the
+    list of fields does not have to be kept in sync in several places.
+
+    :param src: the source AT object
+    :param target: the target DX object
+    """
+    # NOTE: always convert string values to unicode for dexterity fields!
+    target.title = u""  # calculated
+    target.description = u""  # not used
+    target.salutation = api.safe_unicode(src.getSalutation() or "")
+    target.firstname = api.safe_unicode(src.getFirstname() or "")
+    target.middleinitial = api.safe_unicode(src.getMiddleinitial() or "")
+    target.middlename = api.safe_unicode(src.getMiddlename() or "")
+    target.surname = api.safe_unicode(src.getSurname() or "")
+    target.username = api.safe_unicode(src.getUsername() or "")
+    target.email_address = api.safe_unicode(src.getEmailAddress() or "")
+    target.business_phone = api.safe_unicode(src.getBusinessPhone() or "")
+    target.business_fax = api.safe_unicode(src.getBusinessFax() or "")
+    target.home_phone = api.safe_unicode(src.getHomePhone() or "")
+    target.mobile_phone = api.safe_unicode(src.getMobilePhone() or "")
+    target.job_title = api.safe_unicode(src.getJobTitle() or "")
+    target.department = api.safe_unicode(src.getDepartment() or "")
+
+    # NOTE: Addresses behave differently in AT and DX
+    physical_address = src.getPhysicalAddress() or {}
+    if physical_address:
+        address = to_dx_address(physical_address, PHYSICAL_ADDRESS)
+        target.setPhysicalAddress(address)
+
+    postal_address = src.getPostalAddress() or {}
+    if postal_address:
+        address = to_dx_address(postal_address, POSTAL_ADDRESS)
+        target.setPostalAddress(address)
+
+
 def migrate_contact_to_dx(src, destination=None):
     """Migrate an AT contact to DX in the destination folder
 
@@ -1247,34 +1471,8 @@ def migrate_contact_to_dx(src, destination=None):
         target = destination._getOb(target_id)
 
     # Manually set the fields
-    # NOTE: always convert string values to unicode for dexterity fields!
-    target.title = u""  # calculated
-    target.description = u""  # not used
-    target.salutation = api.safe_unicode(src.getSalutation() or "")
-    target.firstname = api.safe_unicode(src.getFirstname() or "")
-    target.middleinitial = api.safe_unicode(src.getMiddleinitial() or "")
-    target.middlename = api.safe_unicode(src.getMiddlename() or "")
-    target.surname = api.safe_unicode(src.getSurname() or "")
-    target.username = api.safe_unicode(src.getUsername() or "")
-    target.email_address = api.safe_unicode(src.getEmailAddress() or "")
-    target.business_phone = api.safe_unicode(src.getBusinessPhone() or "")
-    target.business_fax = api.safe_unicode(src.getBusinessFax() or "")
-    target.home_phone = api.safe_unicode(src.getHomePhone() or "")
-    target.mobile_phone = api.safe_unicode(src.getMobilePhone() or "")
-    target.job_title = api.safe_unicode(src.getJobTitle() or "")
-    target.department = api.safe_unicode(src.getDepartment() or "")
+    migrate_person_fields(src, target)
     target.cc_contact = src.getRawCCContact() or []
-
-    # NOTE: Addresses behave differently in AT and DX
-    physical_address = src.getPhysicalAddress() or {}
-    if physical_address:
-        address = to_dx_address(physical_address, PHYSICAL_ADDRESS)
-        target.setPhysicalAddress(address)
-
-    postal_address = src.getPostalAddress() or {}
-    if postal_address:
-        address = to_dx_address(postal_address, POSTAL_ADDRESS)
-        target.setPostalAddress(address)
 
     # Migrate the contents from AT to DX
     migrator = getMultiAdapter(
@@ -1303,8 +1501,7 @@ def migrate_contact_to_dx(src, destination=None):
 
     # move eventual contents from source to target
     if api.is_folderish(src):
-        cp = src.manage_cutObjects(ids=src.objectIds())
-        target.manage_pasteObjects(cp)
+        move_children(src, target)
 
     # uncatalog the source object
     migrator.uncatalog_object(src)
@@ -1320,6 +1517,110 @@ def migrate_contact_to_dx(src, destination=None):
         target.setUser(target.getUsername())
 
     logger.info("Migrated Contact from %s -> %s" % (src, target))
+
+
+@upgradestep(product, version)
+def migrate_suppliercontacts_to_dx(tool):
+    """Migrate SupplierContact objects from Archetypes to Dexterity
+    """
+    logger.info("Migrating Supplier Contacts to Dexterity ...")
+
+    # Ensure old AT types are flushed first
+    remove_at_portal_types(tool, REMOVE_AT_TYPES)
+
+    # run required import steps
+    import_typeinfo(tool, profile)
+
+    # whoever runs the upgrade, every supplier contact is migrated
+    query = {"portal_type": "SupplierContact"}
+    catalog = api.get_tool(CONTACT_CATALOG)
+    brains = catalog.unrestrictedSearchResults(query)
+    total = len(brains)
+    logger.info("Found {} Supplier Contacts to migrate".format(total))
+
+    for num, brain in enumerate(brains, start=1):
+        contact = brain._unrestrictedGetObject()
+
+        if num % 100 == 0:
+            logger.info("Progress: {}/{} supplier contacts migrated".format(
+                num, total))
+            transaction.savepoint()
+
+        # Skip if already migrated to Dexterity
+        if not api.is_at_content(contact):
+            logger.info("[{}/{}] Already migrated: {}".format(
+                num, total, api.get_path(contact)))
+            continue
+
+        migrate_suppliercontact_to_dx(contact)
+
+    logger.info("Migrating Supplier Contacts to Dexterity [DONE]")
+
+
+def migrate_suppliercontact_to_dx(src):
+    """Migrate an AT supplier contact to DX, in its own container
+
+    Supplier contacts live inside their Supplier, that is Dexterity already,
+    so there is no container to move here.
+
+    :param src: The source AT object
+    """
+    portal_type = "SupplierContact"
+
+    if api.get_portal_type(src) != portal_type:
+        logger.error("Not a '{}' object: {}".format(portal_type, src))
+        return
+
+    # use a temporary ID, the original one is copied over at the end
+    target_id = tmpID()
+    destination = api.get_parent(src)
+
+    target = destination.get(target_id)
+    if not target:
+        # Don't use the api to skip the auto-id generation
+        target = createContent(portal_type, id=target_id)
+        destination._setObject(target_id, target)
+        target = destination._getOb(target_id)
+
+    # `SupplierContact` adds no fields of its own to `Person`
+    migrate_person_fields(src, target)
+
+    # Migrate the contents from AT to DX
+    migrator = getMultiAdapter((src, target), interface=IContentMigrator)
+
+    # copy all (raw) attributes from the source object to the target
+    migrator.copy_attributes(src, target)
+
+    # copy the UID, so the references to this contact keep resolving
+    migrator.copy_uid(src, target)
+
+    # copy auditlog
+    migrator.copy_snapshots(src, target)
+
+    # copy creators
+    migrator.copy_creators(src, target)
+
+    # copy workflow history
+    migrator.copy_workflow_history(src, target)
+
+    # copy marker interfaces
+    migrator.copy_marker_interfaces(src, target)
+
+    # copy dates
+    migrator.copy_dates(src, target)
+
+    # uncatalog the source object
+    migrator.uncatalog_object(src)
+
+    # delete the old object
+    migrator.delete_object(src)
+
+    # change the ID *after* the original object was removed
+    migrator.copy_id(src, target)
+
+    target.reindexObject()
+
+    logger.info("Migrated SupplierContact from %s -> %s" % (src, target))
 
 
 @upgradestep(product, version)
@@ -1448,8 +1749,7 @@ def migrate_multifile_to_dx(src, destination=None):
 
     # move eventual contents from source to target
     if api.is_folderish(src):
-        cp = src.manage_cutObjects(ids=src.objectIds())
-        target.manage_pasteObjects(cp)
+        move_children(src, target)
 
     # uncatalog the source object
     migrator.uncatalog_object(src)
@@ -1937,6 +2237,13 @@ def migrate_setup_fields_to_dx(tool):
         dx_field_name = field_info[1]
         converter = field_info[2] if len(field_info) > 2 else None
 
+        # Keep the current value of fields that are in the DX setup already
+        if at_field_name in SETUP_FIELDS_IN_DX:
+            logger.info("Field {} is in the senaite setup already "
+                        "[SKIP]".format(at_field_name))
+            skipped += 1
+            continue
+
         # Get the AT field
         at_field = bika_setup.getField(at_field_name)
         if not at_field:
@@ -2198,9 +2505,7 @@ def migrate_arreport_to_dx(src, destination=None):
 
     # move eventual contents from source to target
     if api.is_folderish(src):
-        if src.objectIds():
-            cp = src.manage_cutObjects(ids=src.objectIds())
-            target.manage_pasteObjects(cp)
+        move_children(src, target)
 
     # uncatalog the source object
     migrator.uncatalog_object(src)
@@ -2261,8 +2566,10 @@ def migrate_worksheets_to_dx(tool):
         if portal_type not in type_info.allowed_content_types:
             type_info.allowed_content_types = allowed_types + (portal_type,)
 
-        # Rename old AT worksheets folder
-        portal.manage_renameObject("worksheets", "worksheets-old")
+        # Rename old AT worksheets folder. Earlier steps may have removed
+        # the AT type already, without it the folder cannot be renamed
+        with temporary_type_info(portal_type, ws_container.meta_type):
+            portal.manage_renameObject("worksheets", "worksheets-old")
 
         # restore the allowed_types
         type_info.allowed_content_types = allowed_types
@@ -2299,11 +2606,9 @@ def migrate_worksheets_to_dx(tool):
                 "Progress: {}/{} worksheets migrated".format(num, total))
             transaction.commit()
         brain_path = brain.getPath()
-        try:
-            worksheet = api.get_object(brain)
-        except (AttributeError, KeyError) as exc:
-            logger.warn(
-                "Cannot get Worksheet at %s: %s" % (brain_path, exc))
+        worksheet = get_loaded_object(brain)
+        if worksheet is None:
+            logger.warn("Cannot get Worksheet at %s" % brain_path)
             catalog.uncatalog_object(brain_path)
             problematic.append(brain_path)
             continue
@@ -2458,6 +2763,24 @@ def migrate_worksheet_to_dx(src, destination):
     logger.info("Migrated Worksheet from %s -> %s" % (src, target))
 
 
+def get_former_registry_value(name, default=None):
+    """The value of a registry record the site may have from an earlier
+    version, by the name of its field
+
+    Unlike `get_registry_record`, a site that never had the record is no
+    error: the default is returned without logging.
+
+    :param name: the name of the field of the record
+    :param default: what to return when the site has no such record
+    """
+    registry = getUtility(IRegistry)
+    suffix = "." + name
+    for key in registry.records.keys():
+        if key.endswith(suffix):
+            return registry[key]
+    return default
+
+
 @upgradestep(product, version)
 def migrate_analysis_columns_to_setup(tool):
     """Migrate analysis columns order from registry to setup
@@ -2465,14 +2788,13 @@ def migrate_analysis_columns_to_setup(tool):
     logger.info(
         "Migrating analysis columns order to setup ..."
     )
-    from senaite.core.registry import get_registry_record
     from senaite.core.vocabularies.setup import ANALYSIS_COLUMNS
     from senaite.core.vocabularies.setup import WORKSHEET_ANALYSIS_COLUMNS
 
     setup = api.get_senaite_setup()
 
     # Migrate sample view columns
-    registry_sample = get_registry_record(
+    registry_sample = get_former_registry_value(
         "sampleview_analysis_columns_order", default=[]
     ) or []
     if registry_sample:
@@ -2488,7 +2810,7 @@ def migrate_analysis_columns_to_setup(tool):
         )
 
     # Migrate worksheet view columns
-    registry_ws = get_registry_record(
+    registry_ws = get_former_registry_value(
         "worksheetview_analysis_columns_order", default=[]
     ) or []
     if registry_ws:
@@ -2705,7 +3027,7 @@ def reindex_client_title(tool):
     for num, brain in enumerate(brains):
         if num and num % 1000 == 0:
             logger.info("Reindexed %s/%s samples ..." % (num, total))
-        obj = api.get_object(brain, default=None)
+        obj = get_loaded_object(brain)
         if obj is None:
             continue
         catalog.catalog_object(obj, api.get_path(obj),
@@ -2752,19 +3074,29 @@ def add_sample_analyses_keywords_metadata(tool):
     value as metadata lets the samples listing display the contained analysis
     keywords (and host the keyword filter) without waking up each object.
     Refresh the metadata of existing samples so the column is populated.
+
+    The column may exist already: `setup_core_catalogs` of an earlier step
+    adds every column of the catalog definition, without a value for the
+    existing samples. Therefore the samples without a value are refreshed
+    whether the column was added here or before.
     """
     catalog = api.get_tool(SAMPLE_CATALOG)
-    if not add_catalog_column(catalog, "getAnalysesKeywords"):
-        return
+    add_catalog_column(catalog, "getAnalysesKeywords")
 
-    brains = catalog(portal_type="AnalysisRequest")
+    # whoever runs the upgrade, every sample counts
+    query = {"portal_type": "AnalysisRequest"}
+    brains = catalog.unrestrictedSearchResults(query)
     total = len(brains)
     logger.info("Refreshing getAnalysesKeywords metadata of %s samples ..."
                 % total)
     for num, brain in enumerate(brains):
         if num and num % 1000 == 0:
             logger.info("Refreshed %s/%s samples ..." % (num, total))
-        obj = api.get_object(brain, default=None)
+            transaction.savepoint(optimistic=True)
+        # the column of a sample without a value holds `Missing.Value`
+        if isinstance(brain.getAnalysesKeywords, (list, tuple)):
+            continue
+        obj = get_loaded_object(brain, unrestricted=True)
         if obj is None:
             continue
         # Refresh only the getAnalysesKeywords metadata column via the partial
@@ -2774,6 +3106,7 @@ def add_sample_analyses_keywords_metadata(tool):
         # index already exists and its value is unchanged.
         catalog.catalog_object(obj, api.get_path(obj), idxs=[],
                                update_metadata=["getAnalysesKeywords"])
+        obj._p_deactivate()
     logger.info("Refreshing getAnalysesKeywords metadata [DONE]")
 
 
@@ -2922,16 +3255,18 @@ def reindex_client_tree_allowed_roles():
         catalog = api.get_tool(catalog_id, default=None)
         if catalog is None:
             continue
-        # An empty query returns no results at all, list every entry
-        brains = catalog.searchAll()
-        for brain in brains:
-            uid = getattr(brain, "UID", None)
-            if uid and uid in seen:
+        # Walk the paths of the catalog, never its entries: `searchAll`
+        # reads the metadata records by position, which walks the record
+        # buckets from the first one on every read the ZODB cache cannot
+        # serve. On a catalog with more buckets than the cache holds, as
+        # the analyses one in production, the walk repeats after every
+        # savepoint and the step takes weeks instead of hours
+        paths = list(catalog._catalog.uids.keys())
+        for path in paths:
+            if path in seen:
                 continue
-            try:
-                obj = brain.getObject()
-            except (AttributeError, KeyError):
-                continue
+            seen.add(path)
+            obj = get_loaded_object_by_path(path, unrestricted=True)
             if obj is None:
                 continue
             if not (IClient.providedBy(obj)
@@ -2951,8 +3286,6 @@ def reindex_client_tree_allowed_roles():
                 # troubleshooting but do not interrupt the upgrade.
                 logger.debug(
                     "_p_deactivate failed on %r: %s" % (obj, exc))
-            if uid:
-                seen.add(uid)
             total += 1
             if total % REINDEX_BATCH_SIZE == 0:
                 transaction.savepoint(optimistic=True)
@@ -3420,9 +3753,9 @@ def rename_attachments_catalog(tool):
                 % (old_catalog_id, ATTACHMENTS_CATALOG))
     total = 0
     for brain in old_catalog.searchAll():
-        obj = api.get_object(brain, default=None)
+        obj = get_loaded_object(brain)
         if obj is None:
-            # a stale entry of the catalog being dropped
+            # a stale entry of the catalog being dropped, or a damaged object
             continue
         catalog.catalog_object(obj)
         obj._p_deactivate()

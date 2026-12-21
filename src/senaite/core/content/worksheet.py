@@ -1361,7 +1361,10 @@ class Worksheet(Container):
             if slot not in available_slots:
                 continue
 
-            ref_definition_uid = row.get(wst_type, None)
+            # Imported layouts wrap the single reference UID in a list.
+            ref_definition_uid = row.get(wst_type)
+            if isinstance(ref_definition_uid, (list, tuple)):
+                ref_definition_uid = next(iter(ref_definition_uid), None)
             if not ref_definition_uid:
                 # Only reference analyses with reference definition can be used
                 # in worksheet templates

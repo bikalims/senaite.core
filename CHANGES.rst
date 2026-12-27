@@ -4,6 +4,7 @@ Changelog
 2.7.0 (unreleased)
 ------------------
 
+- Limit the Primary Contact and CC Contacts preferences to active contacts of the current client
 - #3115 Reindex the duplicates of the analyses of a sample along with them
 - #3111 Fix the setup items not found by the title of their calculation, department, sample point or sample type
 - #3105 Revoke the Owner role on the client content when a contact is unlinked from its user

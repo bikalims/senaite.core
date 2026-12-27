@@ -4,6 +4,7 @@ Changelog
 2.7.0 (unreleased)
 ------------------
 
+- Limit the Primary Contact and CC Contacts preferences to active contacts of the current client
 - #3141 Re-enable the CSRF protection site-wide
 - #3128 Fix moved Archetypes objects left with two records in the UID catalog
 - #3142 Fix the catalog lookup by type refusing a unicode portal type

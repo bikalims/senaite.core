@@ -150,8 +150,9 @@ class ClientAwareReferenceWidgetVocabulary(DefaultReferenceWidgetVocabulary):
             if client_uid:
                 portal_types = self.get_portal_types(query)
                 if "Contact" in portal_types:
-                    # Contact catalog uses getParentUID
-                    query["getParentUID"] = [client_uid, ""]
+                    # Preserve a lookup restricted to this client's contacts.
+                    if query.get("getParentUID") != client_uid:
+                        query["getParentUID"] = [client_uid, ""]
                 else:
                     # Other client-bound types use getClientUID
                     query["getClientUID"] = [client_uid, ""]

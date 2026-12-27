@@ -298,15 +298,10 @@ class Client(Organisation):
 
     @security.public
     def get_contact_field_query(self):
-        """Return the catalog query for contact reference widgets.
-
-        Used as a named query by the PrimaryContact widget to restrict
-        results to contacts relevant for this client: contacts belonging
-        to this client and global contacts (not under any client)
-        """
-        uid = api.get_uid(self)
+        """Limit both preference lookups to this client's active contacts."""
         return {
-            "getParentUID": [uid, ""],
+            "portal_type": "Contact",
+            "getParentUID": api.get_uid(self),
             "is_active": True,
             "sort_on": "sortable_title",
             "sort_order": "ascending",
